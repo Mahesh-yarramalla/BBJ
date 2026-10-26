@@ -1,5 +1,7 @@
 
+import { createHmac } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
 import {
   createAdminSession,
   verifyAdminPassword,
@@ -10,18 +12,20 @@ export const runtime = "nodejs";
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 
-const attempts = new Map<
-  string,
-  { count: number; resetAt: number }
->();
+function getRateLimitKey(windowStart: number): string {
+  const secret = process.env.AUTH_SECRET;
 
-function getClientKey(request: NextRequest): string {
-  // Use the first proxy-provided address when deployed behind a trusted proxy.
-  return (
-    request.headers.get("x-real-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown"
-  );
+  if (!secret || secret.length < 32) {
+    throw new Error("Authentication configuration is invalid.");
+  }
+
+  // Development-only shared identifier.
+  // Never trust arbitrary forwarding headers.
+  const clientKey = "local-development";
+
+  return createHmac("sha256", secret)
+    .update(`${clientKey}:${windowStart}`)
+    .digest("hex");
 }
 
 function hasSameOrigin(request: NextRequest): boolean {
@@ -31,10 +35,23 @@ function hasSameOrigin(request: NextRequest): boolean {
   if (!origin || !host) return false;
 
   try {
-    return new URL(origin).host === host;
+    const originUrl = new URL(origin);
+
+    return (
+      (originUrl.protocol === "http:" ||
+        originUrl.protocol === "https:") &&
+      originUrl.host === host
+    );
   } catch {
     return false;
   }
+}
+
+function unavailableResponse() {
+  return NextResponse.json(
+    { error: "Authentication is temporarily unavailable." },
+    { status: 503 },
+  );
 }
 
 export async function POST(request: NextRequest) {
@@ -45,30 +62,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const key = getClientKey(request);
-  const now = Date.now();
-  const current = attempts.get(key);
-
-  if (current && current.resetAt > now && current.count >= MAX_ATTEMPTS) {
-    return NextResponse.json(
-      { error: "Too many login attempts. Try again in 15 minutes." },
-      {
-        status: 429,
-        headers: { "Retry-After": String(Math.ceil((current.resetAt - now) / 1000)) },
-      },
-    );
-  }
-
-  if (!current || current.resetAt <= now) {
-    attempts.set(key, { count: 0, resetAt: now + WINDOW_MS });
-  }
-
   let body: unknown;
 
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ error: "Invalid request." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid request." },
+      { status: 400 },
+    );
   }
 
   const password =
@@ -86,34 +88,82 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let valid = false;
+  const now = Date.now();
+  const windowStart = Math.floor(now / WINDOW_MS) * WINDOW_MS;
+  const windowEnd = new Date(windowStart + WINDOW_MS);
+
+  let key: string;
+
+  try {
+    key = getRateLimitKey(windowStart);
+
+    // Remove expired buckets opportunistically.
+    // This cleanup is best-effort and must not block login.
+    void prisma.adminLoginAttempt
+      .deleteMany({
+        where: { expiresAt: { lte: new Date(now) } },
+      })
+      .catch(() => undefined);
+
+    // Atomic insert/increment prevents concurrent counter races.
+    const rows = await prisma.$queryRaw<{ count: number }[]>`
+      INSERT INTO "AdminLoginAttempt"
+        ("key", "count", "expiresAt", "updatedAt")
+      VALUES
+        (${key}, 1, ${windowEnd}, CURRENT_TIMESTAMP)
+      ON CONFLICT ("key")
+      DO UPDATE SET
+        "count" = "AdminLoginAttempt"."count" + 1,
+        "updatedAt" = CURRENT_TIMESTAMP
+      RETURNING "count"
+    `;
+
+    const attempts = rows[0]?.count;
+
+    if (typeof attempts !== "number") {
+      throw new Error("Rate limit counter could not be read.");
+    }
+
+    // Count each validly-shaped login submission.
+    // The first five are eligible for password verification.
+    if (attempts > MAX_ATTEMPTS) {
+      const retryAfter = Math.max(
+        1,
+        Math.ceil((windowEnd.getTime() - Date.now()) / 1000),
+      );
+
+      return NextResponse.json(
+        { error: "Too many login attempts. Try again later." },
+        {
+          status: 429,
+          headers: { "Retry-After": String(retryAfter) },
+        },
+      );
+    }
+  } catch {
+    return unavailableResponse();
+  }
+
+  let valid: boolean;
 
   try {
     valid = await verifyAdminPassword(password);
   } catch {
-    return NextResponse.json(
-      { error: "Authentication is temporarily unavailable." },
-      { status: 500 },
-    );
+    return unavailableResponse();
   }
 
   if (!valid) {
-    const entry = attempts.get(key) ?? {
-      count: 0,
-      resetAt: now + WINDOW_MS,
-    };
-
-    entry.count += 1;
-    attempts.set(key, entry);
-
     return NextResponse.json(
       { error: "Invalid password." },
       { status: 401 },
     );
   }
 
-  attempts.delete(key);
-  await createAdminSession();
+  try {
+    await createAdminSession();
+  } catch {
+    return unavailableResponse();
+  }
 
   return NextResponse.json({ success: true });
 }

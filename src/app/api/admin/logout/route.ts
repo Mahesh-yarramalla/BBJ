@@ -4,11 +4,27 @@ import { destroyAdminSession } from "@/lib/admin-auth";
 
 export const runtime = "nodejs";
 
-export async function POST(request: NextRequest) {
+function hasSameOrigin(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
   const host = request.headers.get("host");
 
-  if (!origin || !host) {
+  if (!origin || !host) return false;
+
+  try {
+    const originUrl = new URL(origin);
+
+    return (
+      (originUrl.protocol === "http:" ||
+        originUrl.protocol === "https:") &&
+      originUrl.host === host
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function POST(request: NextRequest) {
+  if (!hasSameOrigin(request)) {
     return NextResponse.json(
       { error: "Invalid request origin." },
       { status: 403 },
@@ -16,19 +32,14 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    if (new URL(origin).host !== host) {
-      return NextResponse.json(
-        { error: "Invalid request origin." },
-        { status: 403 },
-      );
-    }
+    await destroyAdminSession();
+    return NextResponse.json({ success: true });
   } catch {
+    // The cookie is cleared by destroyAdminSession's finally block.
+    // Report failure because database revocation could not be confirmed.
     return NextResponse.json(
-      { error: "Invalid request origin." },
-      { status: 403 },
+      { error: "Logout could not be completed. Please try again." },
+      { status: 503 },
     );
   }
-
-  await destroyAdminSession();
-  return NextResponse.json({ success: true });
 }

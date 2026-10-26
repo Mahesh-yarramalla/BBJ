@@ -252,3 +252,24 @@ model InventoryMovement {
   @@index([productVariantId, createdAt])
   @@index([orderId])
 }
+
+
+model AdminSession {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@index([revokedAt, expiresAt])
+}
+
+model AdminLoginAttempt {
+  key       String   @id
+  count     Int      @default(0)
+  expiresAt DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
+}
