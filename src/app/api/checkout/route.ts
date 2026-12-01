@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { FulfillmentType, InventoryMovementReason, OrderStatus, Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
@@ -9,6 +9,90 @@ const POSTCODE = "641004";
 
 const BUSINESS_TIME_ZONE = "Asia/Kolkata";
 const MAX_ADVANCE_DAYS = 90;
+
+
+const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9_-]{16,128}$/;
+
+function getCheckoutRequestHash(payload: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(payload))
+    .digest("hex");
+}
+
+function getCheckoutSuccessResponse(order: {
+  orderNumber: string;
+  totalPaise: number;
+  deliveryFeePaise: number;
+}) {
+  return {
+    orderNumber: order.orderNumber,
+    totalPaise: order.totalPaise,
+    deliveryFeePaise: order.deliveryFeePaise,
+  };
+}
+
+
+async function findIdempotentOrder(
+  idempotencyKey: string,
+  requestHash: string
+) {
+  const existing = await prisma.order.findUnique({
+    where: {
+      checkoutRequestKey: idempotencyKey,
+    },
+    select: {
+      orderNumber: true,
+      totalPaise: true,
+      deliveryFeePaise: true,
+      checkoutRequestHash: true,
+    },
+  });
+
+  if (!existing) {
+    return null;
+  }
+
+  if (existing.checkoutRequestHash !== requestHash) {
+    return {
+      conflict: true as const,
+    };
+  }
+
+  return {
+    conflict: false as const,
+    response: getCheckoutSuccessResponse(existing),
+  };
+}
+
+async function recoverIdempotentResponse(
+  idempotencyKey: string,
+  requestHash: string
+): Promise<NextResponse | null> {
+  const existing = await findIdempotentOrder(
+    idempotencyKey,
+    requestHash
+  );
+
+  if (!existing) {
+    return null;
+  }
+
+  if (existing.conflict) {
+    return jsonError(
+      "This checkout key was already used for a different request. Please restart checkout.",
+      409
+    );
+  }
+
+  return NextResponse.json(existing.response, {
+    status: 200,
+    headers: {
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+
 
 function getIndiaDateTime(date = new Date()) {
   const parts = new Intl.DateTimeFormat("en-GB", {
@@ -111,9 +195,26 @@ export async function GET() {
   }
 }
 
+
 export async function POST(request: Request) {
+  let idempotencyKey = "";
+  let requestHash = "";
+
   try {
+    idempotencyKey = request.headers.get("Idempotency-Key") ?? "";
+
+    if (
+      !idempotencyKey ||
+      !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)
+    ) {
+      return jsonError(
+        "A valid Idempotency-Key header is required.",
+        400
+      );
+    }
+
     const body: unknown = await request.json();
+
     if (!body || typeof body !== "object") return jsonError("Invalid checkout request.");
     const b = body as Record<string, unknown>;
     const name = typeof b.customerName === "string" ? b.customerName.trim() : "";
@@ -137,6 +238,74 @@ export async function POST(request: Request) {
       quantities.set(item.variantId, (quantities.get(item.variantId) ?? 0) + item.quantity);
     }
     if ([...quantities.values()].some((q) => q > 99)) return jsonError("Maximum quantity per product is 99.");
+
+const normalizedItems = [...quantities.entries()]
+  .map(([variantId, quantity]) => ({ variantId, quantity }))
+  .sort((a, b) => a.variantId.localeCompare(b.variantId));
+
+requestHash = getCheckoutRequestHash({
+  customerName: name,
+  customerPhone: phone,
+  customerEmail: email,
+  customerNotes: notes,
+  fulfillmentType: type,
+  fulfillmentSlotId: slotId,
+  scheduledFor:
+    typeof b.scheduledFor === "string" ? b.scheduledFor : "",
+  items: normalizedItems,
+  deliveryAddress1:
+    typeof b.deliveryAddress1 === "string"
+      ? b.deliveryAddress1.trim()
+      : "",
+  deliveryAddress2:
+    typeof b.deliveryAddress2 === "string"
+      ? b.deliveryAddress2.trim()
+      : "",
+  deliveryCity:
+    typeof b.deliveryCity === "string"
+      ? b.deliveryCity.trim()
+      : "Coimbatore",
+  deliveryState:
+    typeof b.deliveryState === "string"
+      ? b.deliveryState.trim()
+      : "Tamil Nadu",
+  deliveryPostcode:
+    typeof b.deliveryPostcode === "string"
+      ? b.deliveryPostcode.trim()
+      : "",
+  pickupLocationId:
+    typeof b.pickupLocationId === "string"
+      ? b.pickupLocationId
+      : "",
+});
+
+
+
+const existingCheckout = await findIdempotentOrder(
+  idempotencyKey,
+  requestHash
+);
+
+if (existingCheckout?.conflict) {
+  return jsonError(
+    "This checkout key was already used for a different request. Please restart checkout.",
+    409
+  );
+}
+
+if (existingCheckout) {
+  return NextResponse.json(
+    existingCheckout.response,
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    }
+  );
+}
+
+
     const ids = [...quantities.keys()];
     const variants = await prisma.productVariant.findMany({
       where: { id: { in: ids }, isActive: true, product: { isActive: true, category: { isActive: true } } },
@@ -157,8 +326,8 @@ export async function POST(request: Request) {
     let postcode: string | null = null;
     let deliveryFeePaise = 0;
     let scheduledFor: Date | null = null;
-    
-    
+
+
     if (typeof b.scheduledFor === "string" && b.scheduledFor) {
       const parsed = new Date(b.scheduledFor);
       if (!Number.isFinite(parsed.getTime())) {
@@ -168,14 +337,14 @@ export async function POST(request: Request) {
       const requested = getIndiaDateTime(parsed);
       const today = getIndiaDateTime(now).date;
       const latestDate = addCalendarDays(today, MAX_ADVANCE_DAYS);
-      
+
       if (parsed.getTime() <= now.getTime()) {
         return jsonError("Choose a future fulfillment date and time.");
       }
-      
+
       if (requested.date > latestDate) {
         return jsonError("Orders can only be scheduled up to 90 days in advance.");
-      
+
       }
       const maxPreparationHours = Math.max(
         ...variants.map((variant) => variant.product.preparationHours)
@@ -185,7 +354,7 @@ export async function POST(request: Request) {
       if (parsed.getTime() < earliestAllowedTime) {
         return jsonError(
           `Your order needs at least ${maxPreparationHours} hours of preparation. Please choose a later time.`
-        
+
         );
       }
       if (
@@ -200,7 +369,7 @@ export async function POST(request: Request) {
           503
         );
       }
-      
+
       if (!slot.weekdays.includes(getIndiaWeekday(requested.date))) {
         return jsonError(
           "That fulfillment slot is not available on the selected day."
@@ -213,7 +382,7 @@ export async function POST(request: Request) {
         return jsonError(
           "Choose a date and time that falls within your selected slot."
         );
-      
+
       }
       const currentIndiaTime = getIndiaDateTime(now);
       if (
@@ -285,8 +454,16 @@ export async function POST(request: Request) {
       }
       const created = await tx.order.create({
         data: {
-          orderNumber, status: OrderStatus.PENDING, fulfillmentType: type,
-          customerName: name, customerPhone: phone, customerEmail: email || null, customerNotes: notes,
+          orderNumber,
+          checkoutRequestKey: idempotencyKey,
+          checkoutRequestHash: requestHash,
+          status: OrderStatus.PENDING,
+          fulfillmentType: type,
+          customerName: name,
+          customerPhone: phone,
+          customerEmail: email || null,
+          customerNotes: notes,
+
           deliveryZoneId, pickupLocationId, fulfillmentSlotId: slot.id,
           deliveryAddress1: address1, deliveryAddress2: address2, deliveryCity: city, deliveryState: state, deliveryPostcode: postcode,
           scheduledFor, subtotalPaise, deliveryFeePaise, discountPaise: 0, totalPaise,
@@ -299,6 +476,40 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ orderNumber: order.orderNumber, totalPaise, deliveryFeePaise }, { status: 201 });
   } catch (error) {
+
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      (error.code === "P2002" || error.code === "P2034")
+    ) {
+      try {
+        const recovered = await recoverIdempotentResponse(
+          idempotencyKey,
+          requestHash
+        );
+
+        if (recovered) {
+          return recovered;
+        }
+      } catch (recoveryError) {
+        console.error(
+          "Checkout idempotency recovery failed:",
+          recoveryError
+        );
+
+        return jsonError(
+          "We couldn't confirm your order status. Please retry checkout using the same checkout session.",
+          409
+        );
+      }
+
+      if (error.code === "P2034") {
+        return jsonError(
+          "Checkout couldn't be confirmed yet. Please retry the same checkout request without changing its details.",
+          409
+        );
+      }
+    }
+
     if (error instanceof Error && error.message === "SLOT_FULL") {
       return jsonError(
         "That time slot has filled up. Please choose another date or time.",
@@ -307,15 +518,6 @@ export async function POST(request: Request) {
     }
     if (error instanceof Error && error.message === "SCHEDULE_REQUIRED") {
       return jsonError("Choose a fulfillment date and time.");
-    }
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2034"
-    ) {
-      return jsonError(
-        "Another booking was processed at the same time. Please refresh checkout and try again.",
-        409
-      );
     }
 
     if (error instanceof Error && error.message.startsWith("STOCK_CHANGED:")) return jsonError(`${error.message.slice(14)} stock changed while checking out. Refresh your bag.`, 409);

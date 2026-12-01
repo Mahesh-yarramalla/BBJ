@@ -10,6 +10,45 @@ type Pickup = { id: string; name: string; addressLine1: string | null; addressLi
 type Options = { postcode: string; deliveryEnabled: boolean; routingConfigured: boolean; zones: Array<{ id: string; name: string }>; pickupLocations: Pickup[]; deliverySlots: Slot[]; pickupSlots: Slot[]; ratePaisePerKm: number };
 const CART_KEY = "bake-and-bloom-cart";
 
+const CHECKOUT_ATTEMPT_KEY = "bake-and-bloom-checkout-attempt";
+
+type CheckoutAttempt = {
+  key: string;
+  requestBody: string;
+};
+
+function getCheckoutAttempt(requestBody: string): CheckoutAttempt {
+  const existing = sessionStorage.getItem(CHECKOUT_ATTEMPT_KEY);
+
+  if (existing) {
+    try {
+      const attempt = JSON.parse(existing) as CheckoutAttempt;
+
+      if (
+        typeof attempt.key === "string" &&
+        typeof attempt.requestBody === "string" &&
+        attempt.requestBody === requestBody
+      ) {
+        return attempt;
+      }
+    } catch {
+      // Invalid saved attempt: create a new one.
+    }
+  }
+
+  const attempt: CheckoutAttempt = {
+    key: crypto.randomUUID(),
+    requestBody,
+  };
+
+  sessionStorage.setItem(
+    CHECKOUT_ATTEMPT_KEY,
+    JSON.stringify(attempt)
+  );
+
+  return attempt;
+}
+
 function readCart(): CartItem[] {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(CART_KEY) ?? "[]");
@@ -132,23 +171,82 @@ export default function CheckoutPage() {
     return () => controller.abort();
   }, [cart, fulfillmentType]);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setMessage("");
-    if (!cart.length) { setMessage("Your bag is empty. Add products before checkout."); return; }
-    if (!fulfillmentSlotId) { setMessage("No active fulfillment slot is selected. Please contact the bakery while slots are being configured."); return; }
-    setBusy(true);
-    try {
-      const response = await fetch("/api/checkout", {
-        method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
-        body: JSON.stringify({ customerName, customerPhone, customerEmail, customerNotes, fulfillmentType, fulfillmentSlotId, scheduledFor: scheduledFor ? new Date(scheduledFor).toISOString() : "", items: cart, deliveryAddress1, deliveryAddress2, deliveryCity, deliveryState, deliveryPostcode, pickupLocationId }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error ?? "Unable to place order.");
-      localStorage.removeItem(CART_KEY);
-      window.location.assign(`/order-confirmation/${encodeURIComponent(data.orderNumber)}`);
-    } catch (e) { setMessage(e instanceof Error ? e.message : "Unable to place order."); }
-    finally { setBusy(false); }
+
+async function submit(event: FormEvent<HTMLFormElement>) {
+  event.preventDefault();
+  setMessage("");
+
+  if (busy) return;
+
+  if (!cart.length) {
+    setMessage("Your bag is empty. Add products before checkout.");
+    return;
   }
+
+  if (!fulfillmentSlotId) {
+    setMessage(
+      "No active fulfillment slot is selected. Please contact the bakery while slots are being configured."
+    );
+    return;
+  }
+
+  setBusy(true);
+
+  try {
+    const requestBody = JSON.stringify({
+      customerName,
+      customerPhone,
+      customerEmail,
+      customerNotes,
+      fulfillmentType,
+      fulfillmentSlotId,
+      scheduledFor: scheduledFor
+        ? new Date(scheduledFor).toISOString()
+        : "",
+      items: cart,
+      deliveryAddress1,
+      deliveryAddress2,
+      deliveryCity,
+      deliveryState,
+      deliveryPostcode,
+      pickupLocationId,
+    });
+
+    const attempt = getCheckoutAttempt(requestBody);
+
+    const response = await fetch("/api/checkout", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": attempt.key,
+      },
+      cache: "no-store",
+      body: attempt.requestBody,
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error ?? "Unable to place order.");
+    }
+
+    // Only clear the attempt after confirmed success.
+    sessionStorage.removeItem(CHECKOUT_ATTEMPT_KEY);
+    localStorage.removeItem(CART_KEY);
+
+    window.location.assign(
+      `/order-confirmation/${encodeURIComponent(data.orderNumber)}`
+    );
+  } catch (e) {
+    setMessage(
+      e instanceof Error
+        ? e.message
+        : "Unable to place order."
+    );
+  } finally {
+    setBusy(false);
+  }
+}
 
   return (
     <section className="checkout-section">

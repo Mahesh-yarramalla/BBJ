@@ -163,9 +163,11 @@ enum InventoryMovementReason {
 }
 
 model Order {
-  id              String          @id @default(cuid())
-  orderNumber     String          @unique
-  status          OrderStatus     @default(PENDING)
+  id                  String          @id @default(cuid())
+  orderNumber         String          @unique
+  checkoutRequestKey  String?         @unique
+  checkoutRequestHash String?
+  status              OrderStatus     @default(PENDING)
   fulfillmentType FulfillmentType
 
   // Customer details captured when the order is placed
