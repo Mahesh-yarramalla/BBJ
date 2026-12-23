@@ -168,7 +168,7 @@ model Order {
   checkoutRequestKey  String?         @unique
   checkoutRequestHash String?
   status              OrderStatus     @default(PENDING)
-  fulfillmentType FulfillmentType
+  fulfillmentType     FulfillmentType
 
   // Customer details captured when the order is placed
   customerName  String
@@ -255,7 +255,6 @@ model InventoryMovement {
   @@index([orderId])
 }
 
-
 model AdminSession {
   id        String    @id @default(cuid())
   tokenHash String    @unique
@@ -268,6 +267,15 @@ model AdminSession {
 }
 
 model AdminLoginAttempt {
+  key       String   @id
+  count     Int      @default(0)
+  expiresAt DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
+}
+
+model OrderTrackingAttempt {
   key       String   @id
   count     Int      @default(0)
   expiresAt DateTime

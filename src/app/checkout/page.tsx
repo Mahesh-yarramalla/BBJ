@@ -284,8 +284,15 @@ async function submit(event: FormEvent<HTMLFormElement>) {
                     <input required type="tel" minLength={8} maxLength={20} value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} autoComplete="tel" />
                   </label>
                   <label className="checkout-full">
-                    Email (optional)
-                    <input type="email" value={customerEmail} onChange={(e) => setCustomerEmail(e.target.value)} autoComplete="email" />
+                    Email address
+                    <input
+                     required
+                     type="email"
+                     value={customerEmail}
+                     onChange={(e) => setCustomerEmail(e.target.value)}
+                     autoComplete="email"
+                     maxLength={254}
+                    />
                   </label>
                 </div>
               </section>
