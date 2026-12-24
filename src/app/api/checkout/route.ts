@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  EmailNotificationType,
   FulfillmentType,
   InventoryMovementReason,
   OrderStatus,
   Prisma,
 } from "@prisma/client";
+import { createEmailNotification } from "@/lib/email/outbox";
 import { prisma } from "@/lib/prisma";
 
 export const dynamic = "force-dynamic";
@@ -399,6 +401,16 @@ export async function POST(request: Request) {
 
     let deliveryZoneId: string | null = null;
     let pickupLocationId: string | null = null;
+    let pickupLocationDetails: {
+      id: string;
+      name: string;
+      addressLine1: string | null;
+      addressLine2: string | null;
+      city: string;
+      state: string;
+      postcode: string | null;
+      instructions: string | null;
+    } | null = null;
     let address1: string | null = null;
     let address2: string | null = null;
     let city: string | null = null;
@@ -516,6 +528,16 @@ export async function POST(request: Request) {
       });
       if (!location) return jsonError("That pickup location is unavailable.");
       pickupLocationId = location.id;
+      pickupLocationDetails = {
+        id: location.id,
+        name: location.name,
+        addressLine1: location.addressLine1,
+        addressLine2: location.addressLine2,
+        city: location.city,
+        state: location.state,
+        postcode: location.postcode,
+        instructions: location.instructions,
+      };
     }
 
     const subtotalPaise = variants.reduce(
@@ -528,6 +550,8 @@ export async function POST(request: Request) {
     )
       return jsonError("Order total is invalid.", 400);
     const totalPaise = subtotalPaise + deliveryFeePaise;
+    if (!Number.isSafeInteger(totalPaise))
+      return jsonError("Order total is invalid.", 400);
     const orderNumber = `BBJ-${Date.now().toString(36).toUpperCase()}-${randomBytes(3).toString("hex").toUpperCase()}`;
 
     const order = await prisma.$transaction(
@@ -603,6 +627,56 @@ export async function POST(request: Request) {
                 lineTotalPaise: v.pricePaise * quantities.get(v.id)!,
               })),
             },
+          },
+        });
+        if (!created.customerEmail) {
+          throw new Error("ORDER_EMAIL_MISSING");
+        }
+        await createEmailNotification(tx, {
+          eventKey: `orderCreated:${created.id}`,
+          orderId: created.id,
+          type: EmailNotificationType.ORDER_CREATED,
+          toEmail: created.customerEmail,
+          subject: `Order confirmation - ${created.orderNumber}`,
+          payload: {
+            customerName: created.customerName,
+            orderNumber: created.orderNumber,
+            fulfillmentType: created.fulfillmentType,
+            scheduledFor: created.scheduledFor?.toISOString() ?? null,
+            fulfillmentSlot: {
+              label: slot.label,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+            },
+            delivery:
+              created.fulfillmentType === FulfillmentType.DELIVERY
+                ? {
+                    addressLine1: created.deliveryAddress1,
+                    addressLine2: created.deliveryAddress2,
+                    city: created.deliveryCity,
+                    state: created.deliveryState,
+                    postcode: created.deliveryPostcode,
+                  }
+                : null,
+            pickup:
+              created.fulfillmentType === FulfillmentType.PICKUP
+                ? pickupLocationDetails
+                : null,
+            items: variants.map((variant) => {
+              const quantity = quantities.get(variant.id)!;
+              return {
+                productName: variant.product.name,
+                variantName: variant.name,
+                unit: variant.unit,
+                quantity,
+                unitPricePaise: variant.pricePaise,
+                lineTotalPaise: variant.pricePaise * quantity,
+              };
+            }),
+            subtotalPaise: created.subtotalPaise,
+            deliveryFeePaise: created.deliveryFeePaise,
+            discountPaise: created.discountPaise,
+            totalPaise: created.totalPaise,
           },
         });
         await tx.inventoryMovement.createMany({
