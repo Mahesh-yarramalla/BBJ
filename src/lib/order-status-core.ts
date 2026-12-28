@@ -1,4 +1,5 @@
-import { OrderStatus, Prisma } from "@prisma/client";
+import { EmailNotificationType, OrderStatus, Prisma } from "@prisma/client";
+import { createEmailNotification } from "@/lib/email/outbox";
 import { prisma } from "@/lib/prisma";
 
 export class OrderActionError extends Error {
@@ -28,6 +29,32 @@ export async function updateAdminOrderStatus(
             orderNumber: true,
             status: true,
             fulfillmentType: true,
+            customerEmail: true,
+            customerName: true,
+            scheduledFor: true,
+            deliveryAddress1: true,
+            deliveryAddress2: true,
+            deliveryCity: true,
+            deliveryState: true,
+            deliveryPostcode: true,
+            pickupLocation: {
+              select: {
+                name: true,
+                addressLine1: true,
+                addressLine2: true,
+                city: true,
+                state: true,
+                postcode: true,
+                instructions: true,
+              },
+            },
+            fulfillmentSlot: {
+              select: {
+                label: true,
+                startTime: true,
+                endTime: true,
+              },
+            },
             items: {
               select: {
                 productVariantId: true,
@@ -136,6 +163,46 @@ export async function updateAdminOrderStatus(
           if (result.count !== 1) {
             throw new OrderActionError("ORDER_CHANGED");
           }
+        }
+
+        const recipient = order.customerEmail?.trim();
+        if (recipient) {
+          await createEmailNotification(tx, {
+            eventKey: `orderStatus:${order.id}:${order.status}:${next}`,
+            orderId: order.id,
+            type: EmailNotificationType.ORDER_STATUS_CHANGED,
+            toEmail: recipient,
+            subject: `Order update - ${order.orderNumber}`,
+            payload: {
+              customerName: order.customerName,
+              orderNumber: order.orderNumber,
+              previousStatus: order.status,
+              newStatus: next,
+              fulfillmentType: order.fulfillmentType,
+              scheduledFor: order.scheduledFor?.toISOString() ?? null,
+              fulfillmentSlot: order.fulfillmentSlot
+                ? {
+                    label: order.fulfillmentSlot.label,
+                    startTime: order.fulfillmentSlot.startTime,
+                    endTime: order.fulfillmentSlot.endTime,
+                  }
+                : null,
+              delivery:
+                order.fulfillmentType === "DELIVERY"
+                  ? {
+                      addressLine1: order.deliveryAddress1,
+                      addressLine2: order.deliveryAddress2,
+                      city: order.deliveryCity,
+                      state: order.deliveryState,
+                      postcode: order.deliveryPostcode,
+                    }
+                  : null,
+              pickup:
+                order.fulfillmentType === "PICKUP"
+                  ? order.pickupLocation
+                  : null,
+            },
+          });
         }
 
         return tx.order.findUniqueOrThrow({

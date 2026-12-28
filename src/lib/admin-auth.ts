@@ -2,38 +2,22 @@
 import "server-only";
 
 import {
-  createHmac,
+  createHash,
+  randomBytes,
   scrypt as scryptCallback,
   timingSafeEqual,
 } from "node:crypto";
 import { promisify } from "node:util";
 import { cookies } from "next/headers";
+import { prisma } from "@/lib/prisma";
 
 const scrypt = promisify(scryptCallback);
 
 const COOKIE_NAME = "bbj_admin_session";
 const SESSION_DURATION_SECONDS = 8 * 60 * 60;
 
-type SessionPayload = {
-  expiresAt: number;
-};
-
-function getAuthSecret(): string {
-  const secret = process.env.AUTH_SECRET;
-
-  if (!secret || secret.length < 32) {
-    throw new Error(
-      "AUTH_SECRET must be set to a strong secret of at least 32 characters.",
-    );
-  }
-
-  return secret;
-}
-
-function sign(value: string): string {
-  return createHmac("sha256", getAuthSecret())
-    .update(value)
-    .digest("base64url");
+function getTokenHash(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -64,14 +48,19 @@ export async function verifyAdminPassword(
 }
 
 export async function createAdminSession(): Promise<void> {
-  const expiresAt =
-    Math.floor(Date.now() / 1000) + SESSION_DURATION_SECONDS;
+  const token = randomBytes(32).toString("base64url");
+  const tokenHash = getTokenHash(token);
+  const expiresAt = new Date(
+    Date.now() + SESSION_DURATION_SECONDS * 1000,
+  );
 
-  const payload = Buffer.from(
-    JSON.stringify({ expiresAt } satisfies SessionPayload),
-  ).toString("base64url");
+  await prisma.adminSession.create({
+    data: {
+      tokenHash,
+      expiresAt,
+    },
+  });
 
-  const token = `${payload}.${sign(payload)}`;
   const cookieStore = await cookies();
 
   cookieStore.set(COOKIE_NAME, token, {
@@ -84,36 +73,57 @@ export async function createAdminSession(): Promise<void> {
 }
 
 export async function isAdminAuthenticated(): Promise<boolean> {
-  const token = (await cookies()).get(COOKIE_NAME)?.value;
-
-  if (!token) return false;
-
-  const parts = token.split(".");
-  if (parts.length !== 2) return false;
-
-  const [payload, signature] = parts;
-
   try {
-    if (!safeEqual(signature, sign(payload))) return false;
+    const token = (await cookies()).get(COOKIE_NAME)?.value;
 
-    const decoded = Buffer.from(payload, "base64url").toString("utf8");
-    const session = JSON.parse(decoded) as SessionPayload;
+    if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+      return false;
+    }
 
-    return (
-      Number.isSafeInteger(session.expiresAt) &&
-      session.expiresAt > Math.floor(Date.now() / 1000)
-    );
+    const tokenHash = getTokenHash(token);
+
+    const session = await prisma.adminSession.findUnique({
+      where: { tokenHash },
+      select: {
+        expiresAt: true,
+        revokedAt: true,
+      },
+    });
+
+    if (!session || session.revokedAt !== null) {
+      return false;
+    }
+
+    return session.expiresAt.getTime() > Date.now();
   } catch {
+    // Fail closed if session verification or the database fails.
     return false;
   }
 }
 
 export async function destroyAdminSession(): Promise<void> {
-  (await cookies()).set(COOKIE_NAME, "", {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
-    path: "/",
-    maxAge: 0,
-  });
+  const cookieStore = await cookies();
+  const token = cookieStore.get(COOKIE_NAME)?.value;
+
+  try {
+    if (token && /^[A-Za-z0-9_-]{43}$/.test(token)) {
+      await prisma.adminSession.updateMany({
+        where: {
+          tokenHash: getTokenHash(token),
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: new Date(),
+        },
+      });
+    }
+  } finally {
+    cookieStore.set(COOKIE_NAME, "", {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "strict",
+      path: "/",
+      maxAge: 0,
+    });
+  }
 }

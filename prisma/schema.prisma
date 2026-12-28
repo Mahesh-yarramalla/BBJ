@@ -162,11 +162,25 @@ enum InventoryMovementReason {
   MANUAL_ADJUSTMENT
 }
 
+enum EmailNotificationType {
+  ORDER_CREATED
+  ORDER_STATUS_CHANGED
+}
+
+enum EmailNotificationStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+}
+
 model Order {
-  id              String          @id @default(cuid())
-  orderNumber     String          @unique
-  status          OrderStatus     @default(PENDING)
-  fulfillmentType FulfillmentType
+  id                  String          @id @default(cuid())
+  orderNumber         String          @unique
+  checkoutRequestKey  String?         @unique
+  checkoutRequestHash String?
+  status              OrderStatus     @default(PENDING)
+  fulfillmentType     FulfillmentType
 
   // Customer details captured when the order is placed
   customerName  String
@@ -201,6 +215,7 @@ model Order {
 
   items              OrderItem[]
   inventoryMovements InventoryMovement[]
+  emailNotifications EmailNotification[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -208,6 +223,41 @@ model Order {
   @@index([status, createdAt])
   @@index([customerPhone, createdAt])
   @@index([fulfillmentType, scheduledFor])
+}
+
+model EmailNotification {
+  id String @id @default(cuid())
+
+  eventKey String @unique
+  orderId  String
+  order    Order  @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  type    EmailNotificationType
+  status  EmailNotificationStatus @default(PENDING)
+  toEmail String
+  subject String
+  payload Json
+
+  attempts        Int      @default(0)
+  maxAttempts     Int      @default(5)
+  nextAttemptAt   DateTime @default(now())
+
+  processingStartedAt DateTime?
+  processingLeaseUntil DateTime?
+  processedBy        String?
+
+  providerName      String?
+  providerMessageId String?
+
+  lastError String?
+  sentAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@index([status, processingLeaseUntil])
+  @@index([orderId, type])
 }
 
 model OrderItem {
@@ -251,4 +301,33 @@ model InventoryMovement {
 
   @@index([productVariantId, createdAt])
   @@index([orderId])
+}
+
+model AdminSession {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@index([revokedAt, expiresAt])
+}
+
+model AdminLoginAttempt {
+  key       String   @id
+  count     Int      @default(0)
+  expiresAt DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
+}
+
+model OrderTrackingAttempt {
+  key       String   @id
+  count     Int      @default(0)
+  expiresAt DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
 }
