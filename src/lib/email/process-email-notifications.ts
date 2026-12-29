@@ -9,7 +9,11 @@ import {
 } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import type { EmailProvider } from "@/lib/email/email-provider";
+import {
+  SAFE_EMAIL_PROVIDER_ERROR_MESSAGE,
+  SafeEmailProviderError,
+  type EmailProvider,
+} from "@/lib/email/email-provider";
 import { getEmailProvider } from "@/lib/email/get-email-provider";
 import {
   renderOrderConfirmation,
@@ -220,6 +224,10 @@ function parseOrderStatusUpdatePayload(
 }
 
 function getSafeErrorMessage(error: unknown): string {
+  if (error instanceof SafeEmailProviderError) {
+    return SAFE_EMAIL_PROVIDER_ERROR_MESSAGE;
+  }
+
   const message =
     error instanceof SafeNotificationError
       ? error.message
